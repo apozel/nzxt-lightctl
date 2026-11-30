@@ -57,7 +57,7 @@ fn config_path() -> PathBuf {
     dir.join("config.toml")
 }
 
-fn dirs_fallback() -> PathBuf {
+pub(crate) fn dirs_fallback() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
         PathBuf::from(xdg).join("nzxt-lightctl")
     } else if let Ok(home) = std::env::var("HOME") {

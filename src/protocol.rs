@@ -2,8 +2,13 @@ use crate::variants::Variant;
 
 const REPORT_ID: u8 = 0x43;
 const PACKET_SIZE: usize = 64;
+const ZONE_SIZE: usize = 22;
+const MASK_SIZE: usize = 16;
+const ZONE_COUNT: usize = 10;
 
 pub type Color = (u8, u8, u8);
+pub type ColorPackets = [[u8; PACKET_SIZE]; 4];
+pub const LAST_LED: u8 = (MASK_SIZE * 8 - 1) as u8;
 
 fn new_packet() -> [u8; PACKET_SIZE] {
     let mut pkt = [0u8; PACKET_SIZE];
@@ -25,13 +30,85 @@ pub fn build_init_packets() -> [[u8; PACKET_SIZE]; 2] {
 
 /// Build the 4 color burst packets.
 /// `colors` is indexed by internal zone index (10 slots, indices 4/5 null on TKL).
-pub fn build_color_packets(colors: &[Color; 10], variant: &Variant) -> [[u8; PACKET_SIZE]; 4] {
+pub fn build_color_packets(colors: &[Color; 10], variant: &Variant) -> ColorPackets {
     [
         build_burst_one(colors, variant),
         build_burst_two(colors),
-        build_burst_three(colors),
+        build_burst_three(colors, variant),
         build_burst_four(colors),
     ]
+}
+
+fn mask_byte(packets: &mut ColorPackets, zone: usize, byte: usize) -> &mut u8 {
+    // The mask follows the mode byte. A record can cross a packet boundary.
+    let mut offset = zone * ZONE_SIZE + 1 + byte;
+    for (packet, header_size) in packets.iter_mut().zip([4, 3, 3, 3]) {
+        let payload = &mut packet[header_size..];
+        if offset < payload.len() {
+            return &mut payload[offset];
+        }
+        offset -= payload.len();
+    }
+    unreachable!("zone masks fit in the four color packets")
+}
+
+fn led_bit(led: u8) -> (usize, u8) {
+    (usize::from(led / 8), 1 << (led % 8))
+}
+
+fn remove_led(packets: &mut ColorPackets, led: u8) {
+    let (byte, bit) = led_bit(led);
+    for zone in 0..ZONE_COUNT {
+        *mask_byte(packets, zone, byte) &= !bit;
+    }
+}
+
+pub fn move_led(packets: &mut ColorPackets, led: u8, destination: usize) {
+    remove_led(packets, led);
+    let (byte, bit) = led_bit(led);
+    *mask_byte(packets, destination, byte) |= bit;
+}
+
+pub fn default_led_zones(variant: &Variant) -> Vec<&'static str> {
+    let mut packets = build_color_packets(&[(0, 0, 0); ZONE_COUNT], variant);
+    let mut names = vec![""; usize::from(LAST_LED) + 1];
+    for (slot, &name) in variant.user_to_internal().iter().zip(variant.zone_names) {
+        for byte in 0..MASK_SIZE {
+            let mask = *mask_byte(&mut packets, *slot, byte);
+            for bit in 0..8 {
+                if mask & (1 << bit) != 0 {
+                    names[byte * 8 + bit] = name;
+                }
+            }
+        }
+    }
+    names
+}
+
+pub fn build_led_test_packets(led: u8, color: Color, variant: &Variant) -> ColorPackets {
+    let mut colors = [(0, 0, 0); ZONE_COUNT];
+    let test_zone = ZONE_COUNT - 1;
+    colors[test_zone] = color;
+    let mut packets = build_color_packets(&colors, variant);
+    for zone in 0..ZONE_COUNT {
+        for byte in 0..MASK_SIZE {
+            *mask_byte(&mut packets, zone, byte) = if zone == 0 { 0xFF } else { 0 };
+        }
+    }
+    move_led(&mut packets, led, test_zone);
+    packets
+}
+
+pub fn append_black_zone(packets: &mut ColorPackets, leds: &[u8]) {
+    // The final report has room for one more 22-byte color record.
+    let tail = &mut packets[3];
+    let payload_length = usize::from(tail[1]);
+    let mode_offset = 3 + payload_length;
+    tail[1] += ZONE_SIZE as u8;
+    tail[mode_offset] = 0x01;
+    for &led in leds {
+        move_led(packets, led, ZONE_COUNT);
+    }
 }
 
 /// Burst 1: zones 0-1 (esc-row, number-row)
@@ -102,7 +179,7 @@ fn build_burst_two(colors: &[Color; 10]) -> [u8; PACKET_SIZE] {
 }
 
 /// Burst 3: zones 5-7 (null/numpad-lower, arrows, nav-cluster)
-fn build_burst_three(colors: &[Color; 10]) -> [u8; PACKET_SIZE] {
+fn build_burst_three(colors: &[Color; 10], variant: &Variant) -> [u8; PACKET_SIZE] {
     let mut pkt = new_packet();
     pkt[0x01] = 0x3D;
     pkt[0x02] = 0x01;
@@ -128,6 +205,18 @@ fn build_burst_three(colors: &[Color; 10]) -> [u8; PACKET_SIZE] {
     pkt[58] = 0x01;
     pkt[60] = 0x0E;
     pkt[62] = 0x1C;
+
+    // On the MiniTKL, Scroll Lock belongs to navigation and the left arrow
+    // (LED 93) belongs to the arrow cluster.
+    if variant.is_function_minitkl() {
+        const LEFT_ARROW_BIT: u8 = 0x20;
+        const SCROLL_LOCK_BIT: u8 = 0x40;
+        pkt[0x10] &= !SCROLL_LOCK_BIT;
+        pkt[0x1A] |= LEFT_ARROW_BIT;
+        pkt[0x26] |= 0xC0;
+        pkt[0x2A] |= 0x80;
+        pkt[0x30] &= !LEFT_ARROW_BIT;
+    }
 
     for zone_idx in 0..3 {
         let offset = zone_idx + 5;
@@ -258,6 +347,56 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_frame_lights_only_the_requested_led() {
+        let variant = &VARIANTS[5];
+        for led in [0, 60, 93, LAST_LED] {
+            let mut packets = build_led_test_packets(led, (17, 34, 51), variant);
+            assert_eq!(&packets[3][38..41], &[17, 34, 51]);
+            assert_eq!(&packets[0][..5], &[0x43, 0xBD, 0x03, 0x10, 0x01]);
+            for zone in 0..ZONE_COUNT {
+                for byte in 0..MASK_SIZE {
+                    let target = if byte == usize::from(led / 8) { 1 << (led % 8) } else { 0 };
+                    let expected = match zone {
+                        0 => !target,
+                        9 => target,
+                        _ => 0,
+                    };
+                    assert_eq!(*mask_byte(&mut packets, zone, byte), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reassignment_removes_the_led_from_every_previous_zone() {
+        let variant = &VARIANTS[5];
+        let led = 14;
+        let mut packets = build_color_packets(&[(0, 0, 0); ZONE_COUNT], variant);
+        *mask_byte(&mut packets, 6, 1) |= 0x40; // Simulate overlapping legacy masks.
+        assert_ne!(*mask_byte(&mut packets, 6, 1) & 0x40, 0);
+        assert_ne!(*mask_byte(&mut packets, 7, 1) & 0x40, 0);
+        move_led(&mut packets, led, 9);
+        for zone in 0..ZONE_COUNT {
+            assert_eq!(*mask_byte(&mut packets, zone, 1) & 0x40 != 0, zone == 9);
+        }
+    }
+
+    #[test]
+    fn black_zone_extends_the_last_report_and_keeps_other_colors() {
+        let variant = &VARIANTS[5];
+        let mut packets = build_color_packets(&[(17, 34, 51); ZONE_COUNT], variant);
+        append_black_zone(&mut packets, &[14, 93]);
+        assert_eq!(packets[3][1], 0x3c);
+        assert_eq!(packets[3][41], 0x01);
+        assert_eq!(&packets[3][38..41], &[17, 34, 51]);
+        assert_eq!(&packets[3][60..63], &[0, 0, 0]);
+        for zone in 0..=ZONE_COUNT {
+            assert_eq!(*mask_byte(&mut packets, zone, 1) & 0x40 != 0, zone == ZONE_COUNT);
+            assert_eq!(*mask_byte(&mut packets, zone, 11) & 0x20 != 0, zone == ZONE_COUNT);
+        }
+    }
+
+    #[test]
     fn mapping_byte_differs_for_iso() {
         let ansi = &VARIANTS[0]; // TKL ANSI
         let iso = &VARIANTS[1]; // TKL ISO
@@ -268,5 +407,30 @@ mod tests {
 
         assert_eq!(ansi_pkts[0][0x0D], 0x01);
         assert_eq!(iso_pkts[0][0x0D], 0x03);
+    }
+
+    #[test]
+    fn minitkl_uses_compact_navigation_and_arrow_masks() {
+        let packets = |pid| {
+            let variant = VARIANTS.iter().find(|variant| variant.pid == pid).unwrap();
+            let mut colors = [(0, 0, 0); 10];
+            colors[7] = (18, 52, 86);
+            build_color_packets(&colors, variant)
+        };
+
+        for (minitkl, tkl) in [(0x2105, 0x2104), (0x2108, 0x2107)] {
+            let mut expected = packets(tkl);
+            expected[2][0x10] = 0x00;
+            expected[2][0x1A] = 0x60;
+            expected[2][0x26] = 0xF0;
+            expected[2][0x2A] = 0xE0;
+            expected[2][0x30] = 0x14;
+            assert_eq!(packets(minitkl), expected);
+        }
+        assert_eq!(packets(0x2137), packets(0x2107));
+        let zones = default_led_zones(&VARIANTS[5]);
+        for led in [13, 14, 15, 46, 47] {
+            assert_eq!(zones[led], "nav-cluster");
+        }
     }
 }

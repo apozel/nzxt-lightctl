@@ -1,6 +1,8 @@
 mod colors;
 mod config;
 mod device;
+mod gui;
+mod mapping;
 mod protocol;
 mod service;
 mod variants;
@@ -26,6 +28,46 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Open the graphical lighting controller
+    Gui {
+        #[arg(long, hide = true)]
+        state: bool,
+    },
+    #[command(hide = true)]
+    GuiLed {
+        #[arg(long)]
+        pid: u16,
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=protocol::LAST_LED as i64))]
+        led: u8,
+        #[arg(long)]
+        color: String,
+    },
+    #[command(hide = true)]
+    GuiMap {
+        #[arg(long)]
+        pid: u16,
+        #[arg(long)]
+        key: String,
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=protocol::LAST_LED as i64))]
+        led: Option<u8>,
+        #[arg(long, requires = "led")]
+        zone: Option<String>,
+        #[arg(long, requires = "led")]
+        off: bool,
+    },
+    #[command(hide = true)]
+    GuiSwap {
+        #[arg(long)]
+        pid: u16,
+        #[arg(long)]
+        key: String,
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=protocol::LAST_LED as i64))]
+        led: u8,
+        #[arg(long)]
+        other_key: String,
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=protocol::LAST_LED as i64))]
+        other_led: u8,
+    },
     /// Set LED colors (hex or named: red, blue, purple, etc.)
     Set {
         /// Color for all zones (hex or name)
@@ -75,6 +117,41 @@ fn main() {
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
+        Commands::Gui { state } => {
+            if state {
+                gui::print_state()?;
+            } else {
+                gui::launch()?;
+            }
+        }
+
+        Commands::GuiLed { pid, led, color } => {
+            let device = device::Device::detect()?;
+            if device.variant.pid != pid {
+                return Err("Le modèle détecté a changé. Actualisez la détection.".into());
+            }
+            let color = colors::resolve_color(&color)?;
+            device.open()?.test_led(led, color)?;
+        }
+
+        Commands::GuiMap { pid, key, led, zone, off } => {
+            let variant = variants::VARIANTS
+                .iter()
+                .find(|variant| variant.pid == pid)
+                .ok_or("Modèle de clavier inconnu.")?;
+            let assignment = led.map(|led| mapping::Assignment { led, zone, off });
+            mapping::update(variant, key, assignment)?;
+        }
+
+        Commands::GuiSwap { pid, key, led, other_key, other_led } => {
+            let variant = variants::VARIANTS
+                .iter()
+                .find(|variant| variant.pid == pid)
+                .ok_or("Modèle de clavier inconnu.")?;
+            let mapping = mapping::swap(variant, (key, led), (other_key, other_led))?;
+            print!("{}", toml::to_string(&mapping)?);
+        }
+
         Commands::Set { color, rainbow, zone, save } => {
             let dev = device::Device::detect()?;
             let variant = dev.variant;

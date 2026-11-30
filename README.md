@@ -1,6 +1,6 @@
 # nzxt-lightctl
 
-Linux LED controller for NZXT Function keyboards. Single binary, no runtime dependencies.
+Linux LED controller for NZXT Function keyboards. The CLI has no extra runtime dependencies.
 
 > **Status**: Works with NZXT Function TKL ANSI and Function 2 MiniTKL ISO (German layout). Other variants are defined but untested.
 
@@ -61,6 +61,50 @@ sudo nzxt-lightctl uninstall-service
 
 ## Usage
 
+### Graphical interface
+
+The optional desktop interface requires Python 3.11 or newer and PyQt6
+(`python3-pyqt6` on Debian/Ubuntu, with a Python version that meets the requirement).
+Open it from a graphical session with:
+
+```bash
+nzxt-lightctl gui
+# From a source checkout
+cargo run -- gui
+```
+
+Choose a solid color, a rainbow, individual zone colors, or off. You can click a
+zone in the keyboard preview to edit it. To change one zone from a uniform
+base, choose the solid color first, then select the zone and choose its color.
+**Éteindre la zone** sets just that zone to black. Click **Appliquer au clavier** to send
+the colors. Check **Mémoriser ce réglage** before applying to save the setup in the
+same config file the CLI and plug-in service use.
+
+The preview works with the keyboard unplugged. After reconnecting, click
+**Actualiser** to detect the keyboard and enable applying changes. Device access
+uses the same udev setup as the CLI.
+
+Open **Diagnostic LED** to test a single LED with a temporary color while the
+other LEDs are off. The diagram highlights the selected key in purple and the
+other keys in its current zone in blue. **Afficher les numéros LED** replaces
+the key labels with LED numbers and marks unidentified keys with `?`.
+Try the suggested LED number or step
+through the available numbers. Once the physical key lights up, choose a
+destination zone and click **Enregistrer l’affectation**. **Rétablir
+l’affectation d’origine** resets the selected assignment. After a test or a
+mapping change, closing the diagnostic reapplies the colors from the main preview.
+Use **Éteindre cette touche** in the diagnostic to keep its LED off across
+lighting modes. **Rallumer cette touche** restores its zone color.
+To swap two LED numbers, select one key, enter the other key's LED number, and
+click **Échanger**. Each key keeps its custom zone and on/off setting.
+
+Assignments are saved per USB product ID in `mapping-<pid>.toml` alongside the
+lighting configuration. The CLI and plug-in service apply them when setting
+colors. The original MiniTKL ISO diagram uses French AZERTY legends and shows the
+default rainbow in vertical bands where LED positions are known.
+
+### Command line
+
 ```bash
 # Set all zones to a color (hex or named)
 nzxt-lightctl set --color red
@@ -109,12 +153,13 @@ red, green, blue, white, purple, cyan, yellow, orange, pink, magenta, teal, lime
 | arrows | Arrow keys area |
 
 Full-size variants add `numpad-upper` and `numpad-lower` zones.
+On the original Function MiniTKL, F13 and the NZXT key belong to `nav-cluster`.
 
 ## How It Works
 
 NZXT Function keyboards expose a vendor-specific HID interface for LED control. This tool sends HID output reports (report ID `0x43`, 64-byte packets) to the `/dev/hidraw` device on interface 1.
 
-The keyboard has **zone-based** LED control (not per-key). Each zone covers a row or region of the keyboard. The protocol was reverse-engineered from [SignalRGB plugins](https://gitlab.com/signalrgb/signal-plugins/-/tree/master/Plugins/Nzxt/Peripheral%20Protocol).
+This tool controls LEDs by zone. Each zone covers a row or region of the keyboard. The protocol was reverse-engineered from [SignalRGB plugins](https://gitlab.com/signalrgb/signal-plugins/-/tree/master/Plugins/Nzxt/Peripheral%20Protocol), including the [navigation mask for the original MiniTKL](https://gitlab.com/signalrgb/signal-plugins/-/blob/master/Plugins/Nzxt/Peripheral%20Protocol/NZXT_Function_MiniTKL_Keyboard.js).
 
 ### Config
 

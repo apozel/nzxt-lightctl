@@ -1,10 +1,12 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
 
-use crate::protocol::{self, Color};
+use crate::mapping;
+use crate::protocol::{self, Color, ColorPackets};
 use crate::variants::{self, Variant};
 
 const PACKET_DELAY: Duration = Duration::from_millis(1);
@@ -107,14 +109,49 @@ impl OpenDevice {
     }
 
     pub fn send_colors(&mut self, colors: &[Color; 10]) -> io::Result<()> {
+        let mut packets = protocol::build_color_packets(colors, self.variant);
+        let mut off = Vec::new();
+        for assignment in mapping::load(self.variant)?.keys.values() {
+            if assignment.off {
+                off.push(assignment.led);
+            } else if let Some(zone) = &assignment.zone {
+                let user_zone = self
+                    .variant
+                    .zone_name_to_user_index(zone)
+                    .expect("mapping load validated the zone");
+                let slot = self.variant.user_to_internal()[user_zone];
+                protocol::move_led(&mut packets, assignment.led, slot);
+            }
+        }
+
+        if !off.is_empty() {
+            if let Some(slot) = colors.iter().position(|&color| color == (0, 0, 0)) {
+                for led in off {
+                    protocol::move_led(&mut packets, led, slot);
+                }
+            } else {
+                protocol::append_black_zone(&mut packets, &off);
+            }
+        }
+        self.send_packets(&packets)
+    }
+
+    pub fn test_led(&mut self, led: u8, color: Color) -> io::Result<()> {
+        self.send_packets(&protocol::build_led_test_packets(led, color, self.variant))
+    }
+
+    fn send_packets(&mut self, packets: &ColorPackets) -> io::Result<()> {
+        // Keep the initialization and color reports together if another instance is active.
+        if unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
         let init_pkts = protocol::build_init_packets();
         for pkt in &init_pkts {
             self.write_packet(pkt)?;
         }
         thread::sleep(INIT_DELAY);
 
-        let color_pkts = protocol::build_color_packets(colors, self.variant);
-        for pkt in &color_pkts {
+        for pkt in packets {
             self.write_packet(pkt)?;
         }
         Ok(())
