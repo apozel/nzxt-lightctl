@@ -108,7 +108,7 @@ impl OpenDevice {
         Ok(())
     }
 
-    pub fn send_colors(&mut self, colors: &[Color; 10]) -> io::Result<()> {
+    pub fn send_colors(&mut self, colors: &[Color; 10], brightness: Option<u8>) -> io::Result<()> {
         let mut packets = protocol::build_color_packets(colors, self.variant);
         let mut off = Vec::new();
         for assignment in mapping::load(self.variant)?.keys.values() {
@@ -133,18 +133,43 @@ impl OpenDevice {
                 protocol::append_black_zone(&mut packets, &off);
             }
         }
-        self.send_packets(&packets)
+        self.send_packets(&packets, brightness)
+    }
+
+    pub fn set_brightness(&mut self, level: u8) -> io::Result<()> {
+        self.check_brightness_support()?;
+        self.lock_output()?;
+        self.write_packet(&protocol::build_brightness_packet(level))
     }
 
     pub fn test_led(&mut self, led: u8, color: Color) -> io::Result<()> {
-        self.send_packets(&protocol::build_led_test_packets(led, color, self.variant))
+        let packets = protocol::build_led_test_packets(led, color, self.variant);
+        self.send_packets(&packets, None)
     }
 
-    fn send_packets(&mut self, packets: &ColorPackets) -> io::Result<()> {
-        // Keep the initialization and color reports together if another instance is active.
+    fn check_brightness_support(&self) -> io::Result<()> {
+        if self.variant.is_function_minitkl() {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Brightness control is available on the original NZXT Function MiniTKL",
+        ))
+    }
+
+    fn lock_output(&self) -> io::Result<()> {
         if unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_EX) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        Ok(())
+    }
+
+    fn send_packets(&mut self, packets: &ColorPackets, brightness: Option<u8>) -> io::Result<()> {
+        if brightness.is_some() {
+            self.check_brightness_support()?;
+        }
+        // Keep the initialization, color and brightness reports together.
+        self.lock_output()?;
         let init_pkts = protocol::build_init_packets();
         for pkt in &init_pkts {
             self.write_packet(pkt)?;
@@ -153,6 +178,9 @@ impl OpenDevice {
 
         for pkt in packets {
             self.write_packet(pkt)?;
+        }
+        if let Some(level) = brightness {
+            self.write_packet(&protocol::build_brightness_packet(level))?;
         }
         Ok(())
     }

@@ -76,9 +76,10 @@ cargo run -- gui
 Choose a solid color, a rainbow, individual zone colors, or off. You can click a
 zone in the keyboard preview to edit it. To change one zone from a uniform
 base, choose the solid color first, then select the zone and choose its color.
-**Éteindre la zone** sets just that zone to black. Click **Appliquer au clavier** to send
-the colors. Check **Mémoriser ce réglage** before applying to save the setup in the
-same config file the CLI and plug-in service use.
+**Éteindre la zone** sets just that zone to black. On the original Function MiniTKL,
+use **Luminosité** to preview a level between 0% and 100%. Click **Appliquer au clavier**
+to send the colors and any pending brightness change. Check **Mémoriser ce réglage**
+before applying to save the settings in the same config file the CLI and plug-in service use.
 
 The preview works with the keyboard unplugged. After reconnecting, click
 **Actualiser** to detect the keyboard and enable applying changes. Device access
@@ -116,11 +117,16 @@ nzxt-lightctl set --rainbow
 # Set specific zones
 nzxt-lightctl set --zone esc-row red --zone ctrl-row blue
 
+# Change only the brightness on the original Function MiniTKL
+nzxt-lightctl brightness 50
+
 # Turn off LEDs
 nzxt-lightctl off
 
-# Save setting to auto-apply on plug-in
+# Save a setting to auto-apply on plug-in
 nzxt-lightctl set --color purple --save
+# On the original Function MiniTKL, include brightness in the saved setting
+nzxt-lightctl set --color purple --brightness 50 --save
 
 # Apply saved config
 nzxt-lightctl apply

@@ -9,11 +9,18 @@ const ZONE_COUNT: usize = 10;
 pub type Color = (u8, u8, u8);
 pub type ColorPackets = [[u8; PACKET_SIZE]; 4];
 pub const LAST_LED: u8 = (MASK_SIZE * 8 - 1) as u8;
+pub const MAX_BRIGHTNESS: u8 = 100;
 
 fn new_packet() -> [u8; PACKET_SIZE] {
     let mut pkt = [0u8; PACKET_SIZE];
     pkt[0] = REPORT_ID;
     pkt
+}
+
+pub fn build_brightness_packet(level: u8) -> [u8; PACKET_SIZE] {
+    let mut packet = new_packet();
+    packet[1..5].copy_from_slice(&[0x82, 0x00, 0x41, level]);
+    packet
 }
 
 pub fn build_init_packets() -> [[u8; PACKET_SIZE]; 2] {
@@ -305,6 +312,14 @@ mod tests {
     use super::*;
     use crate::variants::VARIANTS;
 
+    #[test]
+    fn brightness_report_matches_minitkl_command() {
+        for level in [0, 50, 100] {
+            let mut expected = [0; 64];
+            expected[..5].copy_from_slice(&[0x43, 0x82, 0x00, 0x41, level]);
+            assert_eq!(build_brightness_packet(level), expected);
+        }
+    }
     #[test]
     fn init_packets_have_correct_headers() {
         let [p1, p2] = build_init_packets();

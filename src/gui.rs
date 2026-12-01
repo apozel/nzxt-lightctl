@@ -14,6 +14,7 @@ use crate::variants::{VARIANTS, Variant};
 struct State {
     device: Option<&'static str>,
     pid: Option<u16>,
+    brightness_supported: Option<bool>,
     device_error: Option<String>,
     config_error: Option<String>,
     layout: &'static str,
@@ -28,6 +29,7 @@ struct State {
 #[derive(Serialize)]
 struct Saved {
     mode: String,
+    brightness: Option<u8>,
     colors: Vec<String>,
 }
 
@@ -110,6 +112,7 @@ pub fn print_state() -> Result<(), Box<dyn std::error::Error>> {
     let state = State {
         device: device.map(|variant| variant.name),
         pid: device.map(|variant| variant.pid),
+        brightness_supported: device.map(Variant::is_function_minitkl),
         device_error,
         config_error,
         layout: match variant.pid {
@@ -146,6 +149,7 @@ fn saved_colors(config: Config, variant: &Variant) -> io::Result<Saved> {
     let internal = config::resolve_colors(&config, variant)?;
     Ok(Saved {
         mode: config.mode,
+        brightness: config.brightness,
         colors: variant
             .user_to_internal()
             .iter()

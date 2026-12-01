@@ -10,7 +10,7 @@ mod variants;
 use std::collections::HashMap;
 use std::process;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(
@@ -24,6 +24,23 @@ use clap::{Parser, Subcommand};
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Args)]
+struct LightingOptions {
+    /// Brightness percentage on the original Function MiniTKL
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=protocol::MAX_BRIGHTNESS as i64))]
+    brightness: Option<u8>,
+
+    /// Save this setting to config for auto-apply
+    #[arg(long)]
+    save: bool,
+
+    #[arg(
+        long, hide = true, requires = "save", conflicts_with = "brightness",
+        value_parser = clap::value_parser!(u8).range(0..=protocol::MAX_BRIGHTNESS as i64)
+    )]
+    save_brightness: Option<u8>,
 }
 
 #[derive(Subcommand)]
@@ -82,15 +99,18 @@ enum Commands {
         #[arg(short, long, num_args = 2, action = clap::ArgAction::Append)]
         zone: Vec<String>,
 
-        /// Save this setting to config for auto-apply
-        #[arg(long)]
-        save: bool,
+        #[command(flatten)]
+        options: LightingOptions,
     },
     /// Turn off all LEDs
     Off {
-        /// Save this setting to config
-        #[arg(long)]
-        save: bool,
+        #[command(flatten)]
+        options: LightingOptions,
+    },
+    /// Set brightness on the original Function MiniTKL (0–100%)
+    Brightness {
+        #[arg(value_parser = clap::value_parser!(u8).range(0..=protocol::MAX_BRIGHTNESS as i64))]
+        level: u8,
     },
     /// Apply saved config
     Apply,
@@ -152,11 +172,16 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             print!("{}", toml::to_string(&mapping)?);
         }
 
-        Commands::Set { color, rainbow, zone, save } => {
+        Commands::Set {
+            color,
+            rainbow,
+            zone,
+            options,
+        } => {
             let dev = device::Device::detect()?;
             let variant = dev.variant;
 
-            let (frame, cfg) = if rainbow {
+            let (frame, mut cfg) = if rainbow {
                 let user_colors = protocol::rainbow_colors(variant.zone_count);
                 let internal = protocol::map_user_colors(&user_colors, variant);
                 (internal, config::Config::rainbow())
@@ -189,31 +214,41 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             };
 
             let mut open = dev.open()?;
-            open.send_colors(&frame)?;
+            open.send_colors(&frame, options.brightness)?;
             eprintln!("LEDs updated on {}", variant.name);
 
-            if save {
+            if options.save {
+                cfg.brightness = options.brightness.or(options.save_brightness);
                 config::save(&cfg)?;
             }
         }
 
-        Commands::Off { save } => {
+        Commands::Off { options } => {
             let dev = device::Device::detect()?;
             let mut open = dev.open()?;
-            open.send_colors(&[(0, 0, 0); 10])?;
+            open.send_colors(&[(0, 0, 0); 10], options.brightness)?;
             eprintln!("LEDs off on {}", dev.variant.name);
 
-            if save {
-                config::save(&config::Config::off())?;
+            if options.save {
+                let mut cfg = config::Config::off();
+                cfg.brightness = options.brightness.or(options.save_brightness);
+                config::save(&cfg)?;
             }
+        }
+
+        Commands::Brightness { level } => {
+            let dev = device::Device::detect()?;
+            dev.open()?.set_brightness(level)?;
+            eprintln!("Brightness set to {level}% on {}", dev.variant.name);
         }
 
         Commands::Apply => {
             let cfg = config::load()?;
             let dev = device::Device::detect()?;
             let colors = config::resolve_colors(&cfg, dev.variant)?;
+            let brightness = cfg.brightness.filter(|_| dev.variant.is_function_minitkl());
             let mut open = dev.open()?;
-            open.send_colors(&colors)?;
+            open.send_colors(&colors, brightness)?;
             eprintln!("Applied saved config to {}", dev.variant.name);
         }
 
@@ -237,6 +272,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     println!("Config:    mode={}", cfg.mode);
                     if let Some(ref c) = cfg.color {
                         println!("           color={c}");
+                    }
+                    if let Some(level) = cfg.brightness {
+                        println!("           brightness={level}%");
                     }
                     if let Some(ref zones) = cfg.zones {
                         for (name, color) in zones {

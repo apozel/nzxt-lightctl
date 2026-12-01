@@ -7,8 +7,8 @@ try:
     from PyQt6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
     from PyQt6.QtWidgets import (
         QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QFrame,
-        QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSpinBox, QVBoxLayout,
-        QWidget,
+        QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSlider, QSpinBox,
+        QVBoxLayout, QWidget,
     )
 except ImportError as error:
     sys.exit(f"L’interface requiert Python 3.11+ et PyQt6 (python3-pyqt6). {error}")
@@ -34,6 +34,7 @@ ZONE_LABELS = {
 }
 OFF = "#000000"
 DEFAULT_COLOR = "#b482ff"
+FULL_BRIGHTNESS = 100
 LAST_LED = 127
 
 # Expected LED numbers by physical row. The diagnostic can correct these positions.
@@ -72,6 +73,15 @@ QPushButton#apply:focus { border: 2px solid #fff3ff; }
 QPushButton#apply:disabled { background: #2d2839; border-color: #383044; color: #a49bb4; }
 QPushButton#zone { text-align: left; padding: 0 7px; }
 QPushButton#swatch { padding: 0; min-height: 0; }
+QSlider { min-height: 22px; }
+QSlider::groove:horizontal { height: 5px; background: #393648; border-radius: 2px; }
+QSlider::sub-page:horizontal { background: #b895fe; border-radius: 2px; }
+QSlider::handle:horizontal { background: #c4a4ff; border: 1px solid #c4a4ff;
+                             border-radius: 7px; width: 13px; margin: -5px 0; }
+QSlider::handle:horizontal:focus { border-color: #fff3ff; }
+QSlider::sub-page:horizontal:disabled, QSlider::handle:horizontal:disabled {
+    background: #60576f; border-color: #60576f;
+}
 QCheckBox { spacing: 8px; }
 QComboBox QAbstractItemView {
     background: #23222e; selection-background-color: #4a3864; border: 1px solid #393648;
@@ -286,6 +296,9 @@ class LightingWindow(QWidget):
         self.solid = DEFAULT_COLOR
         self.zone_colors = None
         self.saved = None
+        self.brightness_supported = None
+        self.brightness_level = None
+        self.brightness_pending = False
         self.pid = None
         self.layout = "standard"
         self.mapping = {}
@@ -351,6 +364,21 @@ class LightingWindow(QWidget):
             self.mode_buttons[mode] = button
             modes.addWidget(button, index // 2, index % 2)
         control_layout.addLayout(modes)
+
+        brightness_row = QHBoxLayout()
+        brightness_label = label("Luminosité", "muted")
+        self.brightness_slider = QSlider(Qt.Orientation.Horizontal)
+        self.brightness_slider.setAccessibleName(brightness_label.text())
+        self.brightness_slider.setRange(0, FULL_BRIGHTNESS)
+        self.brightness_slider.setValue(FULL_BRIGHTNESS)
+        self.brightness_value = label(f"{FULL_BRIGHTNESS} %")
+        self.brightness_value.setMinimumWidth(self.brightness_value.sizeHint().width())
+        self.brightness_value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.brightness_slider.valueChanged.connect(self.update_brightness)
+        brightness_row.addWidget(brightness_label)
+        brightness_row.addWidget(self.brightness_slider, 1)
+        brightness_row.addWidget(self.brightness_value)
+        control_layout.addLayout(brightness_row)
 
         self.editor = QWidget()
         editor = QVBoxLayout(self.editor)
@@ -473,6 +501,10 @@ class LightingWindow(QWidget):
         self.zones = {zone["name"]: zone["color"] for zone in state["zones"]}
         self.device_details.setText(f"{device or 'Aperçu hors connexion'}  ·  {len(self.zones)} zones")
         self.pid = state.get("pid")
+        self.brightness_supported = state.get("brightness_supported")
+        self.brightness_slider.setEnabled(self.brightness_supported is not False)
+        self.brightness_slider.setToolTip("Disponible sur le NZXT Function MiniTKL."
+                                          if self.brightness_supported is False else "")
         self.layout = state["layout"]
         self.mapping = state["mapping"]["keys"]
         self.mapping_error = state.get("mapping_error")
@@ -482,7 +514,8 @@ class LightingWindow(QWidget):
         if first_load:
             self.build_palette(state["palette"])
         saved = state.get("saved")
-        self.saved = (saved["mode"], dict(zip(self.zones, saved["colors"]))) if saved else None
+        self.saved = (saved["mode"], dict(zip(self.zones, saved["colors"])),
+                      saved.get("brightness")) if saved else None
         if first_load and self.saved:
             self.load_saved()
         else:
@@ -583,6 +616,12 @@ class LightingWindow(QWidget):
         if self.valid_color(self.color_entry.text()):
             self.color_entry.setText(self.current_color().upper())
 
+    def update_brightness(self, level):
+        self.brightness_level = level
+        self.brightness_pending = True
+        self.brightness_value.setText(f"{level} %")
+        self.sync_preview()
+
     def sync(self):
         self.mode_buttons[self.mode].setChecked(True)
         editable = self.mode in ("solid", "per-zone")
@@ -596,7 +635,16 @@ class LightingWindow(QWidget):
     def sync_preview(self):
         colors = self.colors()
         selected = self.zone_picker.currentData() if self.mode == "per-zone" else None
-        self.keyboard.colors = colors
+        level = self.brightness_slider.value()
+        if self.brightness_supported is False or level == FULL_BRIGHTNESS:
+            self.keyboard.colors = colors
+        else:
+            scale = level / FULL_BRIGHTNESS
+            self.keyboard.colors = {
+                zone: QColor.fromRgb(*(round(channel * scale)
+                                       for channel in QColor(color).getRgb()[:3])).name()
+                for zone, color in colors.items()
+            }
         self.keyboard.key_assignments = self.mapping
         self.keyboard.selected = selected
         self.keyboard.update()
@@ -621,21 +669,29 @@ class LightingWindow(QWidget):
         self.apply_button.setEnabled(idle and self.can_apply and not invalid and not self.mapping_error)
 
     def load_saved(self):
-        self.mode, colors = self.saved
+        self.mode, colors, self.brightness_level = self.saved
         self.zone_colors = colors.copy() if self.mode == "per-zone" else None
         self.solid = next(iter(colors.values())) if self.mode == "solid" else DEFAULT_COLOR
+        level = FULL_BRIGHTNESS if self.brightness_level is None else self.brightness_level
+        self.brightness_slider.blockSignals(True)
+        self.brightness_slider.setValue(level)
+        self.brightness_slider.blockSignals(False)
+        self.brightness_value.setText(f"{level} %")
         self.sync()
 
     def restore(self):
         self.load_saved()
+        self.brightness_pending = self.brightness_level is not None
         self.feedback.setText("Réglage enregistré chargé dans l’aperçu.")
 
     def apply_lighting(self):
-        self.send_lighting(self.remember.isChecked())
+        self.send_lighting(self.remember.isChecked(), self.brightness_pending)
 
-    def send_lighting(self, remember):
+    def send_lighting(self, remember, apply_brightness=False):
         colors = self.colors()
         mode = self.mode
+        brightness = self.brightness_level if self.brightness_supported else None
+        send_brightness = apply_brightness and brightness is not None
         match mode:
             case "solid":
                 args = ["set", "--color", self.solid]
@@ -647,13 +703,19 @@ class LightingWindow(QWidget):
                     args.extend(["--zone", zone, color])
             case "off":
                 args = ["off"]
+        if send_brightness:
+            args.extend(["--brightness", str(brightness)])
+        elif remember and brightness is not None:
+            args.extend(["--save-brightness", str(brightness)])
         if remember:
             args.append("--save")
 
         def applied(success, stdout, stderr):
             if success:
+                if send_brightness and self.brightness_level == brightness:
+                    self.brightness_pending = False
                 if remember:
-                    self.saved = (mode, colors.copy())
+                    self.saved = (mode, colors.copy(), brightness)
                 self.feedback.setText("Réglage appliqué et enregistré." if remember
                                       else "Réglage appliqué au clavier.")
             else:
