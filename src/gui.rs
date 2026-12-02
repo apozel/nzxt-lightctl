@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::config::{self, Config};
 use crate::device::Device;
 use crate::mapping::{self, Mapping};
-use crate::protocol::{self, Color};
+use crate::protocol::{self, Color, EffectColor, EffectKind};
 use crate::variants::{VARIANTS, Variant};
 
 #[derive(Serialize)]
@@ -15,6 +15,8 @@ struct State {
     device: Option<&'static str>,
     pid: Option<u16>,
     brightness_supported: Option<bool>,
+    device_brightness: Option<u8>,
+    active_profile: Option<u8>,
     device_error: Option<String>,
     config_error: Option<String>,
     layout: &'static str,
@@ -39,6 +41,38 @@ struct Swatch {
     color: String,
 }
 
+#[derive(Serialize)]
+struct Effect {
+    kind: &'static str,
+    speed: Option<u8>,
+    color_mode: Option<&'static str>,
+    color: Option<String>,
+}
+
+pub fn print_effect(record: &[u8; protocol::PACKET_SIZE]) -> Result<(), toml::ser::Error> {
+    let effect = if let Some(effect) = protocol::active_profile_effect(record) {
+        let kind = match effect.kind {
+            EffectKind::Fade => "fade",
+            EffectKind::Line => "line",
+        };
+        let (color_mode, color) = match effect.color {
+            EffectColor::Rainbow => ("rainbow", None),
+            EffectColor::Random => ("random", None),
+            EffectColor::Fixed(color) => ("fixed", Some(hex(color))),
+        };
+        Effect { kind, speed: Some(effect.speed), color_mode: Some(color_mode), color }
+    } else {
+        let kind = if *record == protocol::empty_profile_effect(record[4]) {
+            "none"
+        } else {
+            "unknown"
+        };
+        Effect { kind, speed: None, color_mode: None, color: None }
+    };
+    print!("{}", toml::to_string(&effect)?);
+    Ok(())
+}
+
 pub fn launch() -> io::Result<()> {
     let exe = std::env::current_exe()?;
     let error = Command::new("python3")
@@ -58,12 +92,20 @@ pub fn print_state() -> Result<(), Box<dyn std::error::Error>> {
         Err(error) => Err(error),
     };
 
-    let (device, device_error) = match Device::detect() {
+    let (device, device_error, device_brightness, active_profile) = match Device::detect() {
         Ok(device) => {
-            let error = device.open().err().map(|error| match error.kind() {
+            let (error, brightness, profile) = match device.open() {
+                Ok(mut open) if device.variant.is_function_minitkl() => {
+                    let profile = open.profile().ok();
+                    (None, open.brightness().ok(), profile)
+                }
+                Ok(_) => (None, None, None),
+                Err(error) => (Some(error), None, None),
+            };
+            let error = error.map(|error| match error.kind() {
                 io::ErrorKind::PermissionDenied => concat!(
-                    "Accès au clavier refusé. Installez le service avec ",
-                    "sudo nzxt-lightctl install-service, puis rebranchez le clavier."
+                    "Accès au clavier refusé. Installez la règle udev ",
+                    "70-nzxt-lightctl.rules décrite dans le README, puis rebranchez le clavier."
                 )
                 .into(),
                 io::ErrorKind::NotFound => concat!(
@@ -73,10 +115,10 @@ pub fn print_state() -> Result<(), Box<dyn std::error::Error>> {
                 .into(),
                 _ => error.to_string(),
             });
-            (Some(device.variant), error)
+            (Some(device.variant), error, brightness, profile)
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (None, None),
-        Err(error) => (None, Some(error.to_string())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (None, None, None, None),
+        Err(error) => (None, Some(error.to_string()), None, None),
     };
 
     let variant = device.unwrap_or_else(|| {
@@ -113,6 +155,8 @@ pub fn print_state() -> Result<(), Box<dyn std::error::Error>> {
         device: device.map(|variant| variant.name),
         pid: device.map(|variant| variant.pid),
         brightness_supported: device.map(Variant::is_function_minitkl),
+        device_brightness,
+        active_profile,
         device_error,
         config_error,
         layout: match variant.pid {

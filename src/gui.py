@@ -4,11 +4,11 @@ import sys
 try:
     import tomllib
     from PyQt6.QtCore import QProcess, QRectF, QSize, Qt, QTimer, pyqtSignal
-    from PyQt6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
+    from PyQt6.QtGui import QActionGroup, QColor, QFont, QIcon, QPainter, QPen, QPixmap
     from PyQt6.QtWidgets import (
         QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QFrame,
-        QGridLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSlider, QSpinBox,
-        QVBoxLayout, QWidget,
+        QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QSlider, QSpinBox,
+        QStackedWidget, QVBoxLayout, QWidget,
     )
 except ImportError as error:
     sys.exit(f"L’interface requiert Python 3.11+ et PyQt6 (python3-pyqt6). {error}")
@@ -36,6 +36,9 @@ OFF = "#000000"
 DEFAULT_COLOR = "#b482ff"
 FULL_BRIGHTNESS = 100
 LAST_LED = 127
+MIN_EFFECT_SPEED = 5
+MAX_EFFECT_SPEED = 100
+DEFAULT_EFFECT_SPEED = 70
 
 # Expected LED numbers by physical row. The diagnostic can correct these positions.
 MINITKL_ISO_LEDS = (
@@ -73,6 +76,12 @@ QPushButton#apply:focus { border: 2px solid #fff3ff; }
 QPushButton#apply:disabled { background: #2d2839; border-color: #383044; color: #a49bb4; }
 QPushButton#zone { text-align: left; padding: 0 7px; }
 QPushButton#swatch { padding: 0; min-height: 0; }
+QPushButton#profile { min-width: 100px; }
+QPushButton#profile::menu-indicator { image: none; width: 0; }
+QMenu { background: #23222e; border: 1px solid #393648; padding: 4px; }
+QMenu::item { padding: 6px 20px; }
+QMenu::item:checked { color: #cfb7ff; }
+QMenu::item:selected { background: #36294b; }
 QSlider { min-height: 22px; }
 QSlider::groove:horizontal { height: 5px; background: #393648; border-radius: 2px; }
 QSlider::sub-page:horizontal { background: #b895fe; border-radius: 2px; }
@@ -83,6 +92,9 @@ QSlider::sub-page:horizontal:disabled, QSlider::handle:horizontal:disabled {
     background: #60576f; border-color: #60576f;
 }
 QCheckBox { spacing: 8px; }
+QCheckBox:disabled { color: #9a93aa; }
+QCheckBox::indicator:disabled { background: #21202a; border: 1px solid #393648; }
+QCheckBox::indicator:checked:disabled { background: #60576f; }
 QComboBox QAbstractItemView {
     background: #23222e; selection-background-color: #4a3864; border: 1px solid #393648;
 }
@@ -281,6 +293,131 @@ def color_for_key(color, strength):
     return QColor(*(round(a + (b - a) * strength) for a, b in zip(base, color.getRgb()[:3])))
 
 
+def valid_color(text):
+    return re.fullmatch(r"#?[0-9a-fA-F]{6}", text) is not None
+
+
+def build_palette(grid, colors, set_color):
+    for index, swatch in enumerate(colors):
+        color = swatch["color"]
+        button = QPushButton(objectName="swatch")
+        button.setFixedSize(QSize(26, 23))
+        button.setAccessibleName(f"Couleur {swatch['name']} {color}")
+        button.setToolTip(color.upper())
+        button.setStyleSheet(f"QPushButton#swatch {{ background: {color}; border-radius: 7px; }}")
+        button.clicked.connect(lambda checked, color=color: set_color(color))
+        grid.addWidget(button, index // 8, index % 8)
+
+
+class EffectEditor(QWidget):
+    changed = pyqtSignal()
+
+    def __init__(self):
+        super().__init__()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(11)
+        effect_label = label("Effet à la frappe", "muted")
+        self.kind = QComboBox()
+        self.kind.setAccessibleName(effect_label.text())
+        self.kind.setPlaceholderText("Effet non reconnu")
+        for value, name in (("none", "Aucun"), ("fade", "Fondu"), ("line", "Ligne")):
+            self.kind.addItem(name, value)
+        layout.addWidget(effect_label)
+        layout.addWidget(self.kind)
+
+        self.options = QWidget()
+        options = QVBoxLayout(self.options)
+        options.setContentsMargins(0, 0, 0, 0)
+        options.setSpacing(11)
+        speed_row = QHBoxLayout()
+        speed_label = label("Vitesse", "muted")
+        self.speed = QSlider(Qt.Orientation.Horizontal)
+        self.speed.setAccessibleName(speed_label.text())
+        self.speed.setRange(MIN_EFFECT_SPEED, MAX_EFFECT_SPEED)
+        self.speed.setValue(DEFAULT_EFFECT_SPEED)
+        self.speed_value = label("100 %")
+        self.speed_value.setMinimumWidth(self.speed_value.sizeHint().width())
+        self.speed_value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        speed_row.addWidget(speed_label)
+        speed_row.addWidget(self.speed, 1)
+        speed_row.addWidget(self.speed_value)
+        options.addLayout(speed_row)
+
+        mode_label = label("Mode de couleur", "muted")
+        self.color_mode = QComboBox()
+        self.color_mode.setAccessibleName(mode_label.text())
+        for value, name in (("fixed", "Fixe"), ("rainbow", "Arc-en-ciel"), ("random", "Aléatoire")):
+            self.color_mode.addItem(name, value)
+        options.addWidget(mode_label)
+        options.addWidget(self.color_mode)
+
+        self.fixed_color = QWidget()
+        fixed_color = QVBoxLayout(self.fixed_color)
+        fixed_color.setContentsMargins(0, 0, 0, 0)
+        fixed_color.setSpacing(7)
+        color_row = QHBoxLayout()
+        self.color = QLineEdit("#FFFFFF")
+        self.color.setAccessibleName("Couleur de l’effet")
+        self.color.setPlaceholderText("#RRGGBB")
+        self.color.setMaxLength(7)
+        self.color_button = QPushButton("Choisir…")
+        self.color_button.clicked.connect(self.choose_color)
+        color_row.addWidget(self.color)
+        color_row.addWidget(self.color_button)
+        fixed_color.addLayout(color_row)
+        self.palette = QGridLayout()
+        self.palette.setSpacing(6)
+        fixed_color.addLayout(self.palette)
+        options.addWidget(self.fixed_color)
+        layout.addWidget(self.options)
+        layout.addStretch()
+
+        self.kind.currentIndexChanged.connect(self.sync)
+        self.speed.valueChanged.connect(self.sync)
+        self.color_mode.currentIndexChanged.connect(self.sync)
+        self.color.textChanged.connect(self.sync)
+        self.sync()
+
+    def load(self, effect):
+        self.kind.setCurrentIndex(self.kind.findData(effect["kind"]))
+        self.speed.setValue(effect.get("speed", DEFAULT_EFFECT_SPEED))
+        self.color_mode.setCurrentIndex(self.color_mode.findData(effect.get("color_mode", "fixed")))
+        self.set_color(effect.get("color", "#FFFFFF"))
+
+    def choose_color(self):
+        text = self.color.text()
+        color = QColor("#" + text.lstrip("#")) if valid_color(text) else QColor("#FFFFFF")
+        selected = QColorDialog.getColor(color, self, "Couleur de l’effet")
+        if selected.isValid():
+            self.set_color(selected.name())
+
+    def set_color(self, color):
+        self.color.setText(color.upper())
+
+    def sync(self):
+        self.options.setVisible(self.kind.currentData() in ("fade", "line"))
+        self.fixed_color.setVisible(self.color_mode.currentData() == "fixed")
+        self.speed_value.setText(f"{self.speed.value()} %")
+        color = self.color.text()
+        self.color_button.setIcon(swatch_icon("#" + color.lstrip("#") if valid_color(color) else OFF))
+        self.changed.emit()
+
+    def command_args(self):
+        kind = self.kind.currentData()
+        if kind is None:
+            return None
+        args = ["--kind", kind]
+        if kind != "none":
+            color = self.color_mode.currentData()
+            if color == "fixed":
+                color = self.color.text()
+                if not valid_color(color):
+                    return None
+            args.extend(["--speed", str(self.speed.value()), "--color", color])
+        return args
+
+
 class LightingWindow(QWidget):
     def __init__(self, binary):
         super().__init__()
@@ -299,6 +436,11 @@ class LightingWindow(QWidget):
         self.brightness_supported = None
         self.brightness_level = None
         self.brightness_pending = False
+        self.applied_lighting = None
+        self.active_profile = None
+        self.effect_loaded = False
+        self.profile_zone_edits = set()
+        self.profile_replace_zones = False
         self.pid = None
         self.layout = "standard"
         self.mapping = {}
@@ -308,6 +450,11 @@ class LightingWindow(QWidget):
         self.process = QProcess(self)
         self.process.finished.connect(self.process_finished)
         self.process.errorOccurred.connect(self.process_error)
+        self.profile_reader = QProcess(self)
+        self.profile_reader.finished.connect(self.profile_read_finished)
+        self.profile_timer = QTimer(self)
+        self.profile_timer.setInterval(1500)
+        self.profile_timer.timeout.connect(self.refresh_profile)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(26, 22, 26, 20)
@@ -319,6 +466,23 @@ class LightingWindow(QWidget):
         heading.addWidget(label("Éclairage du clavier", "muted"))
         header.addLayout(heading)
         header.addStretch()
+        self.profile_button = QPushButton(objectName="profile")
+        self.profile_button.setToolTip("Changer de profil du clavier")
+        self.profile_menu = QMenu(self.profile_button)
+        profile_group = QActionGroup(self.profile_menu)
+        self.profile_actions = {}
+        for number in range(1, 5):
+            action = self.profile_menu.addAction(f"Profil {number}")
+            action.setCheckable(True)
+            action.triggered.connect(lambda checked, number=number: self.select_profile(number))
+            profile_group.addAction(action)
+            self.profile_actions[number] = action
+        self.effect_separator = self.profile_menu.addSeparator()
+        self.legacy_effect_color = self.profile_menu.addAction("Couleur de l’effet du profil…")
+        self.legacy_effect_color.triggered.connect(self.choose_profile_effect_color)
+        self.profile_button.setMenu(self.profile_menu)
+        self.profile_button.hide()
+        header.addWidget(self.profile_button)
         self.connection = label("Recherche du clavier…", "connection")
         header.addWidget(self.connection, alignment=Qt.AlignmentFlag.AlignVCenter)
         self.refresh_button = QPushButton("Actualiser")
@@ -352,7 +516,25 @@ class LightingWindow(QWidget):
 
         controls, control_layout = self.panel()
         controls.setFixedWidth(310)
-        control_layout.addWidget(label("Éclairage", "heading"))
+        controls_header = QHBoxLayout()
+        self.controls_heading = label("Éclairage", "heading")
+        controls_header.addWidget(self.controls_heading, 1)
+        self.effect_toggle = QPushButton("Effets", checkable=True)
+        self.effect_toggle.setToolTip("Ouvrir les réglages de l’effet à la frappe")
+        self.effect_toggle.toggled.connect(self.toggle_effects)
+        controls_header.addWidget(self.effect_toggle)
+        control_layout.addLayout(controls_header)
+
+        self.controls_stack = QStackedWidget()
+        self.lighting_panel = QWidget()
+        lighting_layout = QVBoxLayout(self.lighting_panel)
+        lighting_layout.setContentsMargins(0, 0, 0, 0)
+        lighting_layout.setSpacing(11)
+        self.effect_editor = EffectEditor()
+        self.effect_editor.changed.connect(self.sync_actions)
+        self.controls_stack.addWidget(self.lighting_panel)
+        self.controls_stack.addWidget(self.effect_editor)
+        control_layout.addWidget(self.controls_stack, 1)
         modes = QGridLayout()
         modes.setSpacing(7)
         self.mode_buttons = {}
@@ -363,7 +545,7 @@ class LightingWindow(QWidget):
             group.addButton(button)
             self.mode_buttons[mode] = button
             modes.addWidget(button, index // 2, index % 2)
-        control_layout.addLayout(modes)
+        lighting_layout.addLayout(modes)
 
         brightness_row = QHBoxLayout()
         brightness_label = label("Luminosité", "muted")
@@ -378,7 +560,10 @@ class LightingWindow(QWidget):
         brightness_row.addWidget(brightness_label)
         brightness_row.addWidget(self.brightness_slider, 1)
         brightness_row.addWidget(self.brightness_value)
-        control_layout.addLayout(brightness_row)
+        lighting_layout.addLayout(brightness_row)
+        self.brightness_button = QPushButton("Appliquer la luminosité")
+        self.brightness_button.clicked.connect(self.apply_brightness)
+        lighting_layout.addWidget(self.brightness_button)
 
         self.editor = QWidget()
         editor = QVBoxLayout(self.editor)
@@ -408,21 +593,21 @@ class LightingWindow(QWidget):
         self.zone_off_button.setIcon(swatch_icon(OFF))
         self.zone_off_button.clicked.connect(lambda: self.set_color(OFF))
         editor.addWidget(self.zone_off_button)
-        control_layout.addWidget(self.editor)
+        lighting_layout.addWidget(self.editor)
 
         self.mode_hint = label("", "muted")
         self.mode_hint.setWordWrap(True)
-        control_layout.addWidget(self.mode_hint)
-        control_layout.addStretch()
+        lighting_layout.addWidget(self.mode_hint)
+        lighting_layout.addStretch()
 
         divider = QFrame(objectName="line")
         divider.setFixedHeight(1)
         control_layout.addWidget(divider)
         self.remember = QCheckBox("Mémoriser ce réglage")
-        self.remember.setToolTip("Le service peut réappliquer ce réglage au branchement.")
+        self.remember.setToolTip("Enregistre aussi l’aperçu comme préréglage local.")
         control_layout.addWidget(self.remember)
         self.apply_button = QPushButton("Appliquer au clavier", objectName="apply")
-        self.apply_button.clicked.connect(self.apply_lighting)
+        self.apply_button.clicked.connect(self.apply_controls)
         control_layout.addWidget(self.apply_button)
         self.restore_button = QPushButton("Charger le réglage enregistré")
         self.restore_button.clicked.connect(self.restore)
@@ -436,6 +621,7 @@ class LightingWindow(QWidget):
         root.addWidget(self.feedback)
         self.sync()
         QTimer.singleShot(0, self.refresh)
+        self.profile_timer.start()
 
     def panel(self):
         frame = QFrame(objectName="panel")
@@ -447,10 +633,108 @@ class LightingWindow(QWidget):
     def refresh(self):
         self.run(["gui", "--state"], self.receive_state)
 
+    def show_active_profile(self, number):
+        self.active_profile = number if number in self.profile_actions else None
+        self.profile_button.setVisible(self.active_profile is not None)
+        if self.active_profile is None:
+            return
+        self.profile_button.setText(f"Profil {number} ▾")
+        self.profile_actions[number].setChecked(True)
+
+    def refresh_profile(self):
+        if (self.active_profile is not None and self.isActiveWindow() and self.finished is None
+                and self.profile_reader.state() == QProcess.ProcessState.NotRunning):
+            self.profile_reader.start(self.binary, ["gui-profile"])
+
+    def profile_read_finished(self, exit_code, exit_status):
+        output = bytes(self.profile_reader.readAllStandardOutput()).decode("ascii").strip()
+        if (self.finished is None and exit_status == QProcess.ExitStatus.NormalExit
+                and exit_code == 0 and output.isdigit()):
+            number = int(output)
+            if number in self.profile_actions and number != self.active_profile:
+                self.refresh()
+
+    def select_profile(self, number):
+        # Keep the checkmark on the confirmed profile while the command runs.
+        self.show_active_profile(self.active_profile)
+        if number == self.active_profile:
+            return
+
+        def selected(success, stdout, stderr):
+            if success:
+                self.refresh()
+            else:
+                self.feedback.setText(stderr)
+
+        self.run(["gui-profile", str(number)], selected)
+
+    def choose_profile_effect_color(self):
+        color = QColorDialog.getColor(QColor(self.current_color()), self, "Couleur de l’effet du profil")
+        if not color.isValid():
+            return
+
+        def applied(success, stdout, stderr):
+            if success:
+                self.feedback.setText(f"Couleur de l’effet confirmée sur le profil {int(stdout)}.")
+            else:
+                self.feedback.setText(stderr)
+
+        self.feedback.setText("Écriture de la couleur du profil actif…")
+        self.run(["profile-effect-color", color.name()], applied)
+
+    def toggle_effects(self, enabled):
+        self.controls_heading.setText("Effets" if enabled else "Éclairage")
+        self.effect_toggle.setText("Éclairage" if enabled else "Effets")
+        self.effect_toggle.setToolTip(
+            "Revenir aux couleurs de fond" if enabled else "Ouvrir les réglages de l’effet à la frappe"
+        )
+        self.controls_stack.setCurrentWidget(self.effect_editor if enabled else self.lighting_panel)
+        if enabled:
+            self.refresh_effect()
+        self.sync_actions()
+
+    def refresh_effect(self):
+        self.effect_loaded = False
+        if self.active_profile is not None and self.can_apply:
+            self.run(["gui-effect", "--profile", str(self.active_profile)], self.receive_effect)
+
+    def receive_effect(self, success, stdout, stderr):
+        if not success:
+            self.feedback.setText(stderr)
+            return False
+        try:
+            effect = tomllib.loads(stdout)
+        except ValueError as error:
+            self.feedback.setText(str(error))
+            return False
+        self.effect_editor.load(effect)
+        self.effect_loaded = True
+        return True
+
+    def apply_controls(self):
+        if not self.effect_toggle.isChecked():
+            self.apply_lighting()
+            return
+        profile = self.active_profile
+        args = self.effect_editor.command_args()
+        if not self.effect_loaded or profile is None or args is None:
+            return
+
+        def applied(success, stdout, stderr):
+            if self.receive_effect(success, stdout, stderr):
+                self.feedback.setText(f"Effet enregistré dans le profil {profile}.")
+
+        self.feedback.setText(f"Enregistrement de l’effet dans le profil {profile}…")
+        self.run(["gui-effect", "--profile", str(profile), *args], applied)
+
     def closeEvent(self, event):
         if self.finished is not None:
             event.ignore()
         else:
+            self.profile_timer.stop()
+            if self.profile_reader.state() != QProcess.ProcessState.NotRunning:
+                self.profile_reader.kill()
+                self.profile_reader.waitForFinished(200)
             super().closeEvent(event)
 
     def run(self, args, finished):
@@ -484,11 +768,13 @@ class LightingWindow(QWidget):
                 success, stderr = False, str(error)
         if not success:
             self.can_apply = False
+            self.show_active_profile(None)
             self.connection.setText("Détection indisponible")
             self.feedback.setText(stderr)
             return
 
         first_load = not self.zones
+        previous_pid = self.pid
         device = state.get("device")
         device_error = state.get("device_error")
         self.can_apply = device is not None and device_error is None
@@ -501,6 +787,15 @@ class LightingWindow(QWidget):
         self.zones = {zone["name"]: zone["color"] for zone in state["zones"]}
         self.device_details.setText(f"{device or 'Aperçu hors connexion'}  ·  {len(self.zones)} zones")
         self.pid = state.get("pid")
+        self.legacy_effect_color.setVisible(self.pid == 0x2105)
+        self.effect_separator.setVisible(self.pid == 0x2105)
+        if self.pid != 0x2108:
+            self.effect_toggle.setChecked(False)
+        profile = state.get("active_profile")
+        previous_profile = self.active_profile
+        self.show_active_profile(profile)
+        profile_changed = (self.active_profile is not None and previous_profile is not None
+                           and self.active_profile != previous_profile)
         self.brightness_supported = state.get("brightness_supported")
         self.brightness_slider.setEnabled(self.brightness_supported is not False)
         self.brightness_slider.setToolTip("Disponible sur le NZXT Function MiniTKL."
@@ -512,21 +807,35 @@ class LightingWindow(QWidget):
         self.keyboard.set_zones(self.zones, self.layout)
         self.rebuild_zones(self.layout)
         if first_load:
-            self.build_palette(state["palette"])
+            build_palette(self.palette, state["palette"], self.set_color)
+            build_palette(self.effect_editor.palette, state["palette"], self.effect_editor.set_color)
         saved = state.get("saved")
         self.saved = (saved["mode"], dict(zip(self.zones, saved["colors"])),
                       saved.get("brightness")) if saved else None
         if first_load and self.saved:
             self.load_saved()
-        else:
-            self.sync()
+        if profile_changed or ("device_brightness" in state and not self.brightness_pending):
+            self.brightness_pending = False
+            brightness = state.get("device_brightness")
+            self.show_brightness(brightness)
+            if brightness is None:
+                self.brightness_value.setText("—")
+        if first_load or self.pid != previous_pid:
+            self.applied_lighting = (self.mode, self.colors())
+        if self.active_profile != previous_profile or self.pid != previous_pid:
+            self.profile_zone_edits.clear()
+            self.profile_replace_zones = False
+        self.sync()
         self.feedback.setText(
             device_error
             or self.mapping_error
             or (f"Réglage enregistré illisible. {state['config_error']}" if "config_error" in state
+                else f"Profil {self.active_profile} activé." if profile_changed
                 else "Branchez un clavier NZXT Function puis cliquez sur Actualiser." if not device
                 else "Réglage enregistré disponible." if self.saved else "Aucun réglage enregistré.")
         )
+        if self.effect_toggle.isChecked():
+            self.refresh_effect()
 
     def rebuild_zones(self, layout):
         selected = self.zone_picker.currentData()
@@ -553,17 +862,6 @@ class LightingWindow(QWidget):
         self.zone_picker.setCurrentIndex(max(0, self.zone_picker.findData(selected)))
         self.zone_picker.blockSignals(False)
 
-    def build_palette(self, colors):
-        for index, swatch in enumerate(colors):
-            color = swatch["color"]
-            button = QPushButton(objectName="swatch")
-            button.setFixedSize(QSize(26, 23))
-            button.setAccessibleName(f"Couleur {swatch['name']} {color}")
-            button.setToolTip(color.upper())
-            button.setStyleSheet(f"QPushButton {{ background: {color}; }}")
-            button.clicked.connect(lambda checked, color=color: self.set_color(color))
-            self.palette.addWidget(button, index // 8, index % 8)
-
     def colors(self):
         if self.mode == "rainbow":
             return self.zones
@@ -574,6 +872,8 @@ class LightingWindow(QWidget):
     def change_mode(self, mode):
         if mode == "per-zone" and self.mode != "per-zone":
             self.zone_colors = self.colors().copy()
+            self.profile_zone_edits.clear()
+            self.profile_replace_zones = False
         self.mode = mode
         self.sync()
 
@@ -599,21 +899,20 @@ class LightingWindow(QWidget):
         if color.isValid():
             self.set_color(color.name())
 
-    def valid_color(self, text):
-        return re.fullmatch(r"#?[0-9a-fA-F]{6}", text) is not None
-
     def edit_color(self, text):
-        if self.valid_color(text):
+        if valid_color(text):
             color = "#" + text.lstrip("#").lower()
             if self.mode == "per-zone":
-                self.zone_colors[self.zone_picker.currentData()] = color
+                zone = self.zone_picker.currentData()
+                self.zone_colors[zone] = color
+                self.profile_zone_edits.add(zone)
             else:
                 self.solid = color
         self.sync_preview()
         self.sync_actions()
 
     def normalize_color_entry(self):
-        if self.valid_color(self.color_entry.text()):
+        if valid_color(self.color_entry.text()):
             self.color_entry.setText(self.current_color().upper())
 
     def update_brightness(self, level):
@@ -621,6 +920,7 @@ class LightingWindow(QWidget):
         self.brightness_pending = True
         self.brightness_value.setText(f"{level} %")
         self.sync_preview()
+        self.sync_actions()
 
     def sync(self):
         self.mode_buttons[self.mode].setChecked(True)
@@ -656,7 +956,7 @@ class LightingWindow(QWidget):
     def sync_actions(self):
         idle = self.finished is None
         editing = self.mode in ("solid", "per-zone")
-        invalid = editing and not self.valid_color(self.color_entry.text())
+        invalid = editing and not valid_color(self.color_entry.text())
         hint = "Saisissez une couleur hexadécimale à six chiffres." if invalid else {
             "rainbow": "Le dégradé suit l’ordre des zones du clavier.",
             "off": "Toutes les zones seront éteintes après application.",
@@ -664,34 +964,91 @@ class LightingWindow(QWidget):
         self.mode_hint.setText(hint)
         self.mode_hint.setVisible(bool(hint))
         self.refresh_button.setEnabled(idle)
+        self.profile_button.setEnabled(idle and self.can_apply)
         self.diagnostic_button.setEnabled(idle and self.can_apply)
-        self.restore_button.setEnabled(idle and self.saved is not None)
-        self.apply_button.setEnabled(idle and self.can_apply and not invalid and not self.mapping_error)
+        effects = self.effect_toggle.isChecked()
+        self.effect_toggle.setVisible(self.pid == 0x2108)
+        effect_available = self.can_apply and self.active_profile is not None
+        self.effect_toggle.setEnabled(idle and (effects or effect_available))
+        effect_ready = idle and effect_available and self.effect_loaded
+        self.effect_editor.setEnabled(effect_ready)
+        self.remember.setEnabled(not effects)
+        self.restore_button.setEnabled(idle and self.saved is not None and not effects)
+        self.brightness_button.setVisible(self.brightness_supported is True)
+        self.brightness_button.setEnabled(idle and self.can_apply and self.brightness_pending)
+        can_apply = idle and self.can_apply and not invalid and not self.mapping_error
+        if self.pid == 0x2108:
+            can_apply = can_apply and self.active_profile is not None and (
+                self.mode != "per-zone" or self.has_profile_zone_edits() or self.brightness_pending
+            )
+        if effects:
+            can_apply = effect_ready and self.effect_editor.command_args() is not None
+        self.apply_button.setEnabled(can_apply)
+        setting = "l’effet" if effects else "l’éclairage"
+        self.apply_button.setToolTip(
+            f"Enregistre {setting} dans le profil {self.active_profile}."
+            if self.pid == 0x2108 and self.active_profile is not None else ""
+        )
 
     def load_saved(self):
-        self.mode, colors, self.brightness_level = self.saved
+        self.mode, colors, brightness = self.saved
         self.zone_colors = colors.copy() if self.mode == "per-zone" else None
         self.solid = next(iter(colors.values())) if self.mode == "solid" else DEFAULT_COLOR
-        level = FULL_BRIGHTNESS if self.brightness_level is None else self.brightness_level
+        self.show_brightness(brightness)
+        self.sync()
+
+    def show_brightness(self, brightness):
+        self.brightness_level = brightness
+        level = FULL_BRIGHTNESS if brightness is None else brightness
         self.brightness_slider.blockSignals(True)
         self.brightness_slider.setValue(level)
         self.brightness_slider.blockSignals(False)
         self.brightness_value.setText(f"{level} %")
-        self.sync()
 
     def restore(self):
         self.load_saved()
+        self.profile_zone_edits.clear()
+        self.profile_replace_zones = self.mode == "per-zone"
         self.brightness_pending = self.brightness_level is not None
+        self.sync_actions()
         self.feedback.setText("Réglage enregistré chargé dans l’aperçu.")
 
     def apply_lighting(self):
-        self.send_lighting(self.remember.isChecked(), self.brightness_pending)
+        remember = self.remember.isChecked()
+        if self.pid == 0x2108:
+            if self.mode == "per-zone" and not self.has_profile_zone_edits():
+                self.apply_brightness()
+            else:
+                self.send_lighting(remember, self.brightness_pending, self.active_profile)
+        elif (self.brightness_pending and self.brightness_supported and not remember
+                and (self.mode, self.colors()) == self.applied_lighting):
+            self.apply_brightness()
+        else:
+            self.send_lighting(remember, self.brightness_pending)
 
-    def send_lighting(self, remember, apply_brightness=False):
+    def has_profile_zone_edits(self):
+        return bool(self.profile_zone_edits or self.profile_replace_zones)
+
+    def apply_brightness(self):
+        level = self.brightness_level
+
+        def applied(success, stdout, stderr):
+            if success:
+                if self.brightness_level == level:
+                    self.brightness_pending = False
+                self.feedback.setText(f"Luminosité du clavier confirmée à {level} %.")
+            else:
+                self.feedback.setText(stderr)
+
+        self.feedback.setText("Réglage de la luminosité…")
+        self.run(["brightness", str(level)], applied)
+
+    def send_lighting(self, remember, apply_brightness=False, profile=None):
         colors = self.colors()
         mode = self.mode
         brightness = self.brightness_level if self.brightness_supported else None
         send_brightness = apply_brightness and brightness is not None
+        profile_zones = {}
         match mode:
             case "solid":
                 args = ["set", "--color", self.solid]
@@ -701,8 +1058,18 @@ class LightingWindow(QWidget):
                 args = ["set"]
                 for zone, color in colors.items():
                     args.extend(["--zone", zone, color])
+                if profile is not None:
+                    profile_zones = colors.copy() if self.profile_replace_zones else {
+                        zone: color for zone, color in colors.items()
+                        if zone in self.profile_zone_edits
+                    }
+                    if not self.profile_replace_zones:
+                        for zone in profile_zones:
+                            args.extend(["--profile-zone", zone])
             case "off":
                 args = ["off"]
+        if profile is not None:
+            args.extend(["--profile", str(profile)])
         if send_brightness:
             args.extend(["--brightness", str(brightness)])
         elif remember and brightness is not None:
@@ -711,17 +1078,28 @@ class LightingWindow(QWidget):
             args.append("--save")
 
         def applied(success, stdout, stderr):
-            if success:
-                if send_brightness and self.brightness_level == brightness:
-                    self.brightness_pending = False
-                if remember:
-                    self.saved = (mode, colors.copy(), brightness)
+            if not success:
+                self.feedback.setText(stderr)
+                return
+            self.applied_lighting = (mode, colors.copy())
+            if send_brightness and self.brightness_level == brightness:
+                self.brightness_pending = False
+            if remember:
+                self.saved = (mode, colors.copy(), brightness)
+            if profile is not None:
+                if self.mode == "per-zone" and profile_zones:
+                    for zone, color in profile_zones.items():
+                        if self.zone_colors.get(zone) == color:
+                            self.profile_zone_edits.discard(zone)
+                    if self.zone_colors == colors:
+                        self.profile_replace_zones = False
+                self.feedback.setText(f"Éclairage enregistré dans le profil {profile}.")
+            else:
                 self.feedback.setText("Réglage appliqué et enregistré." if remember
                                       else "Réglage appliqué au clavier.")
-            else:
-                self.feedback.setText(stderr)
 
-        self.feedback.setText("Application au clavier…")
+        self.feedback.setText(f"Enregistrement dans le profil {profile}…" if profile is not None
+                              else "Application au clavier…")
         self.run(args, applied)
 
     def open_diagnostic(self):

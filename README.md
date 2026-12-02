@@ -45,6 +45,22 @@ sudo cp target/release/nzxt-lightctl /usr/local/bin/
 
 ## Setup
 
+### Device access without the service
+
+For the GUI or CLI in a local desktop session, install only the udev rule from
+the source checkout. It grants the active session access to the keyboard's LED
+interface through systemd-logind.
+
+```bash
+sudo install -m 0644 udev/70-nzxt-lightctl.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules
+```
+
+Unplug and replug the keyboard, then run `nzxt-lightctl gui` as your regular user
+(or `cargo run -- gui` from the source checkout).
+
+### Automatic setup on plug-in
+
 Install the udev rule (device permissions) and systemd service (auto-apply your saved color on plug-in):
 
 ```bash
@@ -77,9 +93,30 @@ Choose a solid color, a rainbow, individual zone colors, or off. You can click a
 zone in the keyboard preview to edit it. To change one zone from a uniform
 base, choose the solid color first, then select the zone and choose its color.
 **Éteindre la zone** sets just that zone to black. On the original Function MiniTKL,
-use **Luminosité** to preview a level between 0% and 100%. Click **Appliquer au clavier**
-to send the colors and any pending brightness change. Check **Mémoriser ce réglage**
-before applying to save the settings in the same config file the CLI and plug-in service use.
+choose a level and click **Appliquer la luminosité** to set and verify the brightness
+of the keyboard. Click **Appliquer au clavier** to apply color changes.
+The **Profil** menu shows the active onboard profile and switches between the
+four keyboard profiles.
+
+On the original Function MiniTKL ISO, **Appliquer au clavier** saves the
+background in the active profile. For individual zones, select them on the
+left-hand diagram or in the zone list, then edit their colors with the
+lighting controls. Only edited zones are written when applying a zone edit.
+If the profile has an animated background, apply **Couleur unie** first to
+set a fixed background. **Arc-en-ciel** saves the gradient shown in the
+preview across the zones.
+
+On the MiniTKL ISO, **Effets** switches the lighting panel to the profile’s
+reactive effect. Select **Aucun**, **Fondu**, or **Ligne**. Fondu and Ligne
+support speed and fixed, rainbow, or random colors. **Appliquer au clavier**
+saves the effect in the active profile and reads it back. Click **Éclairage**
+to return to the background colors. On the original MiniTKL ANSI, use
+**Couleur de l’effet du profil…** in the profile menu to set a fixed color
+for an existing Fondu or Ligne effect.
+
+Check **Mémoriser ce réglage** to also save the preview as a local preset in the
+config file the CLI and plug-in service use. **Charger le réglage enregistré**
+loads this preset into the preview so you can apply it in full.
 
 The preview works with the keyboard unplugged. After reconnecting, click
 **Actualiser** to detect the keyboard and enable applying changes. Device access
@@ -119,6 +156,8 @@ nzxt-lightctl set --zone esc-row red --zone ctrl-row blue
 
 # Change only the brightness on the original Function MiniTKL
 nzxt-lightctl brightness 50
+# Read the keyboard brightness
+nzxt-lightctl brightness
 
 # Turn off LEDs
 nzxt-lightctl off

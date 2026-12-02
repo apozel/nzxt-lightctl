@@ -10,7 +10,7 @@ mod variants;
 use std::collections::HashMap;
 use std::process;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
 #[command(
@@ -28,6 +28,9 @@ struct Cli {
 
 #[derive(Args)]
 struct LightingOptions {
+    #[arg(long, hide = true, value_parser = clap::value_parser!(u8).range(1..=protocol::PROFILE_COUNT as i64))]
+    profile: Option<u8>,
+
     /// Brightness percentage on the original Function MiniTKL
     #[arg(long, value_parser = clap::value_parser!(u8).range(0..=protocol::MAX_BRIGHTNESS as i64))]
     brightness: Option<u8>,
@@ -49,6 +52,24 @@ enum Commands {
     Gui {
         #[arg(long, hide = true)]
         state: bool,
+    },
+    #[command(hide = true)]
+    GuiProfile {
+        #[arg(value_parser = clap::value_parser!(u8).range(1..=protocol::PROFILE_COUNT as i64))]
+        number: Option<u8>,
+    },
+    #[command(hide = true)]
+    GuiEffect {
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=protocol::PROFILE_COUNT as i64))]
+        profile: u8,
+        #[arg(long, value_enum)]
+        kind: Option<GuiEffectKind>,
+        #[arg(long, requires = "kind", value_parser = clap::value_parser!(u8).range(
+            protocol::MIN_EFFECT_SPEED as i64..=protocol::MAX_EFFECT_SPEED as i64
+        ))]
+        speed: Option<u8>,
+        #[arg(long, requires = "kind")]
+        color: Option<String>,
     },
     #[command(hide = true)]
     GuiLed {
@@ -99,6 +120,9 @@ enum Commands {
         #[arg(short, long, num_args = 2, action = clap::ArgAction::Append)]
         zone: Vec<String>,
 
+        #[arg(long, hide = true, requires_all = ["profile", "zone"], conflicts_with = "rainbow")]
+        profile_zone: Vec<String>,
+
         #[command(flatten)]
         options: LightingOptions,
     },
@@ -107,10 +131,19 @@ enum Commands {
         #[command(flatten)]
         options: LightingOptions,
     },
-    /// Set brightness on the original Function MiniTKL (0–100%)
+    /// Read or set brightness on the original Function MiniTKL (0–100%)
     Brightness {
         #[arg(value_parser = clap::value_parser!(u8).range(0..=protocol::MAX_BRIGHTNESS as i64))]
-        level: u8,
+        level: Option<u8>,
+    },
+    /// Set the fixed Fondu or Ligne effect color in the active MiniTKL profile
+    ProfileEffectColor { color: String },
+    /// Save a background color in the active MiniTKL ISO profile
+    ProfileBackgroundColor {
+        color: String,
+        /// Color only this zone of an existing fixed background
+        #[arg(long)]
+        zone: Option<String>,
     },
     /// Apply saved config
     Apply,
@@ -124,6 +157,13 @@ enum Commands {
     InstallService,
     /// Remove udev rule and systemd service (requires root)
     UninstallService,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum GuiEffectKind {
+    None,
+    Fade,
+    Line,
 }
 
 fn main() {
@@ -143,6 +183,41 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 gui::launch()?;
             }
+        }
+
+        Commands::GuiProfile { number } => {
+            let mut device = device::Device::detect()?.open()?;
+            let active = match number {
+                Some(number) => device.select_profile(number)?,
+                None => device.profile()?,
+            };
+            println!("{active}");
+        }
+
+        Commands::GuiEffect { profile, kind, speed, color } => {
+            use device::ProfileEffectCommand;
+            use protocol::{ActiveEffect, EffectColor, EffectKind};
+
+            let command = match kind {
+                None => ProfileEffectCommand::Read,
+                Some(GuiEffectKind::None) => ProfileEffectCommand::Disable,
+                Some(kind) => {
+                    let kind = match kind {
+                        GuiEffectKind::Fade => EffectKind::Fade,
+                        GuiEffectKind::Line => EffectKind::Line,
+                        GuiEffectKind::None => unreachable!(),
+                    };
+                    let speed = speed.ok_or("Indiquez la vitesse de l’effet.")?;
+                    let color = match color.as_deref().ok_or("Indiquez la couleur de l’effet.")? {
+                        "rainbow" => EffectColor::Rainbow,
+                        "random" => EffectColor::Random,
+                        value => EffectColor::Fixed(colors::resolve_color(value)?),
+                    };
+                    ProfileEffectCommand::Set(ActiveEffect { kind, speed, color })
+                }
+            };
+            let record = device::Device::detect()?.open()?.profile_effect(profile, command)?;
+            gui::print_effect(&record)?;
         }
 
         Commands::GuiLed { pid, led, color } => {
@@ -176,6 +251,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             color,
             rainbow,
             zone,
+            profile_zone,
             options,
         } => {
             let dev = device::Device::detect()?;
@@ -214,8 +290,42 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             };
 
             let mut open = dev.open()?;
-            open.send_colors(&frame, options.brightness)?;
-            eprintln!("LEDs updated on {}", variant.name);
+            if let Some(profile) = options.profile {
+                let zone_edits = profile_zone
+                    .iter()
+                    .map(|name| resolve_zone(name, variant))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let zones: Vec<_> = variant
+                    .user_to_internal()
+                    .iter()
+                    .enumerate()
+                    .filter(|&(index, _)| {
+                        rainbow || cfg.zones.as_ref().is_some_and(|colors| {
+                            colors.contains_key(variant.zone_names[index])
+                                && (zone_edits.is_empty() || zone_edits.contains(&index))
+                        })
+                    })
+                    .map(|(index, &slot)| (index, frame[slot]))
+                    .collect();
+                if zone_edits.iter().any(|edit| !zones.iter().any(|&(index, _)| index == *edit)) {
+                    return Err("Indiquez une couleur pour chaque zone à modifier.".into());
+                }
+                let background = if cfg.mode == "solid" {
+                    device::ProfileBackground::Solid(frame[0])
+                } else {
+                    device::ProfileBackground::Zones {
+                        colors: &zones,
+                        replace: zone_edits.is_empty() && zones.len() == variant.zone_count,
+                    }
+                };
+                println!("{}", open.set_profile_background(Some(profile), background)?);
+                if let Some(level) = options.brightness {
+                    open.set_brightness(level)?;
+                }
+            } else {
+                open.send_colors(&frame, options.brightness)?;
+                eprintln!("LEDs updated on {}", variant.name);
+            }
 
             if options.save {
                 cfg.brightness = options.brightness.or(options.save_brightness);
@@ -226,8 +336,16 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::Off { options } => {
             let dev = device::Device::detect()?;
             let mut open = dev.open()?;
-            open.send_colors(&[(0, 0, 0); 10], options.brightness)?;
-            eprintln!("LEDs off on {}", dev.variant.name);
+            if let Some(profile) = options.profile {
+                let background = device::ProfileBackground::Solid((0, 0, 0));
+                println!("{}", open.set_profile_background(Some(profile), background)?);
+                if let Some(level) = options.brightness {
+                    open.set_brightness(level)?;
+                }
+            } else {
+                open.send_colors(&[(0, 0, 0); 10], options.brightness)?;
+                eprintln!("LEDs off on {}", dev.variant.name);
+            }
 
             if options.save {
                 let mut cfg = config::Config::off();
@@ -238,8 +356,33 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
         Commands::Brightness { level } => {
             let dev = device::Device::detect()?;
-            dev.open()?.set_brightness(level)?;
-            eprintln!("Brightness set to {level}% on {}", dev.variant.name);
+            let mut open = dev.open()?;
+            if let Some(level) = level {
+                open.set_brightness(level)?;
+                eprintln!("Brightness set to {level}% on {}", dev.variant.name);
+            } else {
+                println!("{}", open.brightness()?);
+            }
+        }
+
+        Commands::ProfileEffectColor { color } => {
+            let color = colors::resolve_color(&color)?;
+            let device = device::Device::detect()?;
+            println!("{}", device.open()?.set_profile_effect_color(color)?);
+        }
+
+        Commands::ProfileBackgroundColor { color, zone } => {
+            let color = colors::resolve_color(&color)?;
+            let device = device::Device::detect()?;
+            let mut open = device.open()?;
+            let active = if let Some(zone) = zone {
+                let zones = [(resolve_zone(&zone, device.variant)?, color)];
+                let background = device::ProfileBackground::Zones { colors: &zones, replace: false };
+                open.set_profile_background(None, background)?
+            } else {
+                open.set_profile_background(None, device::ProfileBackground::Solid(color))?
+            };
+            println!("{active}");
         }
 
         Commands::Apply => {
